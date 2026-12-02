@@ -8,6 +8,7 @@ import threading
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field as dataclass_field
+from functools import lru_cache
 from typing import Any, Iterable
 from urllib.parse import urljoin
 
@@ -70,6 +71,22 @@ def cached_xpath(selector: str) -> etree.XPath:
             cache.clear()
         cache[selector] = compiled
     return compiled
+
+
+@lru_cache(maxsize=512)
+def cached_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a regex pattern once and reuse it across extractions."""
+
+    return re.compile(pattern, re.DOTALL)
+
+
+def parse_html(html: str) -> Any:
+    """Parse ``html`` into an lxml root element."""
+
+    document = lxml.html.fromstring(html or "<html></html>")
+    if document.getroottree().getroot() is not document:
+        document = document.getroottree().getroot()
+    return document
 
 
 def is_meaningful_value(value: Any) -> bool:
@@ -143,15 +160,14 @@ class FieldExtractor:
             item for item in campaign.get("fields", []) if isinstance(item, dict)
         ]
 
-    def extract(self, html: str, url: str) -> ExtractionOutcome:
+    def extract(self, html: str, url: str, *, document: Any = None) -> ExtractionOutcome:
         outcome = ExtractionOutcome()
-        try:
-            document = lxml.html.fromstring(html or "<html></html>")
-            if document.getroottree().getroot() is not document:
-                document = document.getroottree().getroot()
-        except (etree.ParserError, ValueError) as exc:
-            outcome.errors.append(f"Не удалось разобрать HTML: {exc}")
-            document = None
+        if document is None:
+            try:
+                document = parse_html(html)
+            except (etree.ParserError, ValueError) as exc:
+                outcome.errors.append(f"Не удалось разобрать HTML: {exc}")
+                document = None
 
         for index, field in enumerate(self.fields, start=1):
             name = str(field.get("name") or f"Поле {index}").strip()
@@ -346,7 +362,7 @@ class FieldExtractor:
     @staticmethod
     def _extract_regex(selector: str, html_text: str) -> str:
         # The regex is applied to the original HTML, not to the lxml tree.
-        compiled = re.compile(selector, re.DOTALL)
+        compiled = cached_regex(selector)
         match = compiled.search(html_text or "")
         if not match:
             return ""

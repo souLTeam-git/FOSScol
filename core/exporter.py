@@ -23,6 +23,8 @@ from core.specs_columns import order_dynamic_columns
 
 INTERNAL_PREFIX = "__"
 PLUGINS_APPLIED_KEY = "__plugins_applied__"
+_ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_INVALID_SHEET_CHARS_RE = re.compile(r"[\[\]:*?/\\]")
 
 
 class ExportError(RuntimeError):
@@ -104,12 +106,14 @@ def result_columns(
             if name and name not in static_columns:
                 static_columns.append(name)
     columns = list(static_columns)
+    seen_columns = set(columns)
     for row in rows:
         for key in row:
-            if _is_internal(key) or key in columns:
+            if _is_internal(key) or key in seen_columns:
                 continue
             if split_enabled and key == source_field:
                 continue
+            seen_columns.add(key)
             columns.append(key)
     if split_enabled:
         static_set = set(static_columns)
@@ -166,32 +170,28 @@ def _safe_cell(value: Any) -> Any:
     value = _stringify(value)
     text = str(value)
     # Excel refuses control characters and cells longer than 32767 chars.
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+    if _ILLEGAL_XML_CHARS_RE.search(text):
+        text = _ILLEGAL_XML_CHARS_RE.sub("", text)
     if len(text) > 32767:
         text = text[:32767]
     return text
 
 
 def _sheet_title(name: str) -> str:
-    title = re.sub(r"[\[\]:*?/\\]", " ", name).strip() or "Результаты"
+    title = _INVALID_SHEET_CHARS_RE.sub(" ", name).strip() or "Результаты"
     return title[:31]
 
 
 def _write_xlsx(columns: list[str], rows: list[dict[str, Any]], path: Path, sheet_name: str) -> None:
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = _sheet_title(sheet_name)
+    workbook = Workbook(write_only=True)
+    sheet = workbook.create_sheet(title=_sheet_title(sheet_name))
+    sheet.append([_safe_cell(column) for column in columns])
 
-    for column_index, column in enumerate(columns, start=1):
-        sheet.cell(row=1, column=column_index, value=_safe_cell(column))
-
-    for row_index, row in enumerate(rows, start=2):
-        for column_index, column in enumerate(columns, start=1):
-            if column == "Статус":
-                value = row.get("__status__", "")
-            else:
-                value = row.get(column, "")
-            sheet.cell(row=row_index, column=column_index, value=_safe_cell(value))
+    for row in rows:
+        sheet.append([
+            _safe_cell(row.get("__status__", "") if column == "Статус" else row.get(column, ""))
+            for column in columns
+        ])
 
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_name: str | None = None

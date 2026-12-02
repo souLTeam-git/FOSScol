@@ -5,9 +5,10 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QDesktopServices
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QApplication,
     QHeaderView,
@@ -16,8 +17,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
@@ -32,13 +32,145 @@ BATCH_INTERVAL_MS = 100
 BATCH_ROW_LIMIT = 50
 
 
-class ResultsTab(QWidget):
-    count_changed = Signal(int)
+def _plain_value(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list, tuple, set)):
+        return str(value)
+    return str(value)
+
+
+def _display_value(value: Any) -> str:
+    text = _plain_value(value)
+    if not text:
+        return ""
+    text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    if len(text) > 500:
+        text = text[:500] + "…"
+    return text
+
+
+def _tooltip_text(text: str) -> str:
+    if len(text) <= TOOLTIP_LIMIT:
+        return text
+    return text[: TOOLTIP_LIMIT - 1] + "…"
+
+
+class _ResultsTableModel(QAbstractTableModel):
+    """Virtual table model backed directly by ``list[dict[str, Any]]``.
+
+    Avoids allocating per-cell ``QTableWidgetItem`` objects (especially for
+    sparse/empty specification columns) so large crawls stay fast and light.
+    """
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._rows: list[dict[str, Any]] = []
         self._headers: list[str] = []
+        self._error_brush = QBrush(QColor("#b42318"))
+        self._ok_brush = QBrush(QColor("#1a7f37"))
+        self._error_bg_brush = QBrush(QColor("#fff0f0"))
+        self._bold_font = QFont()
+        self._bold_font.setBold(True)
+
+    @property
+    def rows(self) -> list[dict[str, Any]]:
+        return self._rows
+
+    @property
+    def headers(self) -> list[str]:
+        return self._headers
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+        if parent.isValid():
+            return 0
+        return len(self._rows)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+        if parent.isValid():
+            return 0
+        return len(self._headers)
+
+    def headerData(  # noqa: N802
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> Any:
+        if role == Qt.ItemDataRole.TextAlignmentRole and orientation == Qt.Orientation.Vertical:
+            return int(Qt.AlignmentFlag.AlignCenter)
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        if orientation == Qt.Orientation.Horizontal:
+            if 0 <= section < len(self._headers):
+                return self._headers[section]
+            return None
+        return section + 1
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
+        if not index.isValid():
+            return None
+        row_idx = index.row()
+        col_idx = index.column()
+        if not (0 <= row_idx < len(self._rows)) or not (0 <= col_idx < len(self._headers)):
+            return None
+
+        row = self._rows[row_idx]
+        header = self._headers[col_idx]
+        is_status = header == "Статус"
+        status = str(row.get("__status__", ""))
+        is_error = status.lower().startswith("ошибка")
+
+        if role == Qt.ItemDataRole.DisplayRole:
+            value = status if is_status else row.get(header, "")
+            return _display_value(value)
+
+        if role == Qt.ItemDataRole.ToolTipRole:
+            value = status if is_status else row.get(header, "")
+            plain = _plain_value(value)
+            return _tooltip_text(plain) if plain else None
+
+        if role == Qt.ItemDataRole.ForegroundRole and is_status:
+            return self._error_brush if is_error else self._ok_brush
+
+        if role == Qt.ItemDataRole.FontRole and is_status and is_error:
+            return self._bold_font
+
+        if role == Qt.ItemDataRole.BackgroundRole and is_error:
+            return self._error_bg_brush
+
+        return None
+
+    def reset_headers(self, headers: list[str]) -> None:
+        self.beginResetModel()
+        self._rows = []
+        self._headers = list(headers)
+        self.endResetModel()
+
+    def clear_rows(self) -> None:
+        if not self._rows:
+            return
+        self.beginResetModel()
+        self._rows = []
+        self.endResetModel()
+
+    def insert_column(self, index: int, header: str) -> None:
+        self.beginInsertColumns(QModelIndex(), index, index)
+        self._headers.insert(index, header)
+        self.endInsertColumns()
+
+    def append_row(self, row: dict[str, Any]) -> None:
+        pos = len(self._rows)
+        self.beginInsertRows(QModelIndex(), pos, pos)
+        self._rows.append(dict(row))
+        self.endInsertRows()
+
+
+class ResultsTab(QWidget):
+    count_changed = Signal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
         self._column_index: dict[str, int] = {}
         self._priority_columns: Any = []
         self._running = False
@@ -81,21 +213,37 @@ class ResultsTab(QWidget):
         toolbar.addWidget(self.clear_button)
         layout.addLayout(toolbar)
 
-        self.table = QTableWidget(0, 0)
+        self._model = _ResultsTableModel(self)
+        self.table = QTableView()
+        self.table.setModel(self._model)
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
         self.table.setSortingEnabled(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectItems)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.verticalHeader().setDefaultSectionSize(30)
-        self.table.verticalHeader().setMinimumWidth(38)
+        vheader = self.table.verticalHeader()
+        vheader.setDefaultSectionSize(30)
+        vheader.setMinimumWidth(26)
+        vheader.setDefaultAlignment(Qt.AlignmentFlag.AlignCenter)
+        vheader.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        corner_btn = self.table.findChild(QAbstractButton)
+        if corner_btn is not None:
+            corner_layout = QVBoxLayout(corner_btn)
+            corner_layout.setContentsMargins(0, 0, 0, 0)
+            corner_label = QLabel("№", corner_btn)
+            corner_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            corner_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            corner_label.setStyleSheet(
+                "color: #4d5663; font-weight: 600; font-size: 8.5pt; background: transparent;"
+            )
+            corner_layout.addWidget(corner_label)
         self.table.horizontalHeader().setHighlightSections(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         self.table.horizontalHeader().setMinimumSectionSize(80)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
-        self.table.itemDoubleClicked.connect(self._on_double_clicked)
+        self.table.doubleClicked.connect(self._on_double_clicked)
         layout.addWidget(self.table, 1)
 
     # ------------------------------------------------------------------
@@ -106,10 +254,8 @@ class ResultsTab(QWidget):
 
     def prepare(self, field_names: list[str]) -> None:
         self._update_timer.stop()
-        self._rows = []
         self._error_count = 0
         self._rows_since_update = 0
-        self.table.clear()
         headers = list(
             dict.fromkeys(
                 str(name).strip()
@@ -119,28 +265,27 @@ class ResultsTab(QWidget):
         )
         if "Статус" not in headers:
             headers.append("Статус")
-        self._headers = headers
-        self.table.setColumnCount(len(headers))
-        self.table.setHorizontalHeaderLabels(headers)
-        self.table.setRowCount(0)
-        for index, header in enumerate(headers):
-            width = 170 if index == 0 else 128
-            if header == "Статус":
-                width = 128
-            self.table.setColumnWidth(index, width)
-        self._column_index = {name: index for index, name in enumerate(headers)}
+        self._model.reset_headers(headers)
+        self._refresh_column_index()
+        for column, header in enumerate(headers):
+            width = 120 if header == "Статус" else max(130, min(260, len(header) * 9 + 30))
+            self.table.setColumnWidth(column, width)
         self._update_count()
         self.count_changed.emit(0)
 
-    def all_rows(self) -> list[dict[str, Any]]:
-        return [copy.deepcopy(row) for row in self._rows]
+    @property
+    def rows(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._model.rows]
 
     def row_count(self) -> int:
-        return len(self._rows)
+        return len(self._model.rows)
+
+    def all_rows(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._model.rows]
 
     @property
     def headers(self) -> list[str]:
-        return list(self._headers)
+        return list(self._model.headers)
 
     def set_running(self, running: bool) -> None:
         self._running = running
@@ -150,7 +295,7 @@ class ResultsTab(QWidget):
 
     # ------------------------------------------------------------------
     def add_row(self, row: dict[str, Any]) -> None:
-        if not self._headers:
+        if not self._model.headers:
             keys = [
                 str(key)
                 for key in row
@@ -165,39 +310,16 @@ class ResultsTab(QWidget):
             if not str(key).startswith(INTERNAL_PREFIX)
             and key not in self._column_index
         ]
-        # Priority spec columns always land before other new columns.
+        scrollbar = self.table.verticalScrollBar()
+        at_bottom = scrollbar.value() >= scrollbar.maximum() - 6
+        status = str(row.get("__status__", ""))
+        error = status.lower().startswith("ошибка")
+
         for key in order_dynamic_columns(new_keys, self._priority_columns):
             if key not in self._column_index:
                 self._insert_column(key)
 
-        scrollbar = self.table.verticalScrollBar()
-        at_bottom = scrollbar.value() >= scrollbar.maximum() - 6
-        table_row = self.table.rowCount()
-        self.table.insertRow(table_row)
-        status = str(row.get("__status__", ""))
-        error = status.lower().startswith("ошибка")
-        for column, header in enumerate(self._headers):
-            if header == "Статус":
-                value = status
-            else:
-                value = row.get(header, "")
-            display = self._display_value(value)
-            item = QTableWidgetItem(display)
-            item.setToolTip(self._tooltip_text(self._plain_value(value)))
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            if header == "Статус":
-                if error:
-                    item.setForeground(QBrush(QColor("#b42318")))
-                    font = item.font()
-                    font.setBold(True)
-                    item.setFont(font)
-                else:
-                    item.setForeground(QBrush(QColor("#1a7f37")))
-            if error:
-                item.setBackground(QBrush(QColor("#fff0f0")))
-            self.table.setItem(table_row, column, item)
-
-        self._rows.append(dict(row))
+        self._model.append_row(row)
         if error:
             self._error_count += 1
         if at_bottom:
@@ -209,44 +331,14 @@ class ResultsTab(QWidget):
             self._update_timer.start()
 
     def _insert_column(self, header: str) -> None:
-        status_index = self._column_index.get("Статус", len(self._headers))
-        insert_at = status_index if status_index >= 0 else len(self._headers)
-        self.table.insertColumn(insert_at)
-        self._headers.insert(insert_at, header)
-        self.table.setHorizontalHeaderLabels(self._headers)
+        status_index = self._column_index.get("Статус", len(self._model.headers))
+        insert_at = status_index if status_index >= 0 else len(self._model.headers)
+        self._model.insert_column(insert_at, header)
         self.table.setColumnWidth(insert_at, max(120, min(230, len(header) * 8 + 26)))
         self._refresh_column_index()
-        for row_index, row in enumerate(self._rows):
-            value = row.get(header, "")
-            item = QTableWidgetItem(self._display_value(value))
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            item.setToolTip(self._tooltip_text(self._plain_value(value)))
-            self.table.setItem(row_index, insert_at, item)
 
     def _refresh_column_index(self) -> None:
-        self._column_index = {name: index for index, name in enumerate(self._headers)}
-
-    @staticmethod
-    def _plain_value(value: Any) -> str:
-        if value is None:
-            return ""
-        if isinstance(value, (dict, list, tuple, set)):
-            return str(value)
-        return str(value)
-
-    @classmethod
-    def _display_value(cls, value: Any) -> str:
-        text = cls._plain_value(value)
-        text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
-        if len(text) > 500:
-            text = text[:500] + "…"
-        return text
-
-    @staticmethod
-    def _tooltip_text(text: str) -> str:
-        if len(text) <= TOOLTIP_LIMIT:
-            return text
-        return text[: TOOLTIP_LIMIT - 1] + "…"
+        self._column_index = {name: index for index, name in enumerate(self._model.headers)}
 
     def flush_updates(self) -> None:
         """Apply the batched row counter/status changes immediately."""
@@ -257,10 +349,10 @@ class ResultsTab(QWidget):
             return
         self._rows_since_update = 0
         self._update_count()
-        self.count_changed.emit(len(self._rows))
+        self.count_changed.emit(len(self._model.rows))
 
     def _update_count(self) -> None:
-        count = len(self._rows)
+        count = len(self._model.rows)
         self.count_label.setText(f"{count} {self._plural(count, 'строка', 'строки', 'строк')}")
         self.error_label.setText(
             f"· ошибок: {self._error_count}" if self._error_count else ""
@@ -275,44 +367,39 @@ class ResultsTab(QWidget):
         return many
 
     def clear_results(self) -> None:
-        if not self._rows:
+        if not self._model.rows:
             return
         answer = QMessageBox.question(
             self,
             "Очистить результаты",
-            f"Удалить все строки результатов ({len(self._rows)})?",
+            f"Удалить все строки результатов ({len(self._model.rows)})?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        self._update_timer.stop()
-        self._rows = []
-        self._error_count = 0
-        self._rows_since_update = 0
-        self.table.setRowCount(0)
-        self._update_count()
-        self.count_changed.emit(0)
+        self.clear_silently()
 
     def clear_silently(self) -> None:
         self._update_timer.stop()
-        self._rows = []
         self._error_count = 0
         self._rows_since_update = 0
-        self.table.setRowCount(0)
+        self._model.clear_rows()
         self._update_count()
         self.count_changed.emit(0)
 
     # ------------------------------------------------------------------
     def copy_all(self) -> None:
-        if not self._rows:
+        rows = self._model.rows
+        headers = self._model.headers
+        if not rows:
             return
-        lines = ["\t".join(self._headers)]
-        for row in self._rows:
+        lines = ["\t".join(headers)]
+        for row in rows:
             values = []
-            for header in self._headers:
+            for header in headers:
                 value = row.get("__status__", "") if header == "Статус" else row.get(header, "")
-                values.append(self._plain_value(value).replace("\t", " ").replace("\n", " "))
+                values.append(_plain_value(value).replace("\t", " ").replace("\n", " "))
             lines.append("\t".join(values))
         QApplication.clipboard().setText("\n".join(lines))
 
@@ -324,30 +411,36 @@ class ResultsTab(QWidget):
         rows = sorted({index.row() for index in indexes})
         columns = sorted({index.column() for index in indexes})
         lines = []
-        for row in rows:
+        for row_idx in rows:
             values = []
-            for column in columns:
-                item = self.table.item(row, column)
-                values.append(item.text().replace("\t", " ") if item else "")
+            for col_idx in columns:
+                text = self._model.data(
+                    self._model.index(row_idx, col_idx), Qt.ItemDataRole.DisplayRole
+                )
+                values.append(str(text or "").replace("\t", " "))
             lines.append("\t".join(values))
         QApplication.clipboard().setText("\n".join(lines))
 
-    def _on_double_clicked(self, item: QTableWidgetItem) -> None:
-        row_index = item.row()
-        if not (0 <= row_index < len(self._rows)):
+    def _on_double_clicked(self, index: QModelIndex) -> None:
+        if not index.isValid():
             return
-        row = self._rows[row_index]
-        header = self._headers[item.column()] if item.column() < len(self._headers) else ""
+        row_index = index.row()
+        rows = self._model.rows
+        headers = self._model.headers
+        if not (0 <= row_index < len(rows)):
+            return
+        row = rows[row_index]
+        header = headers[index.column()] if index.column() < len(headers) else ""
         value = row.get("__status__", "") if header == "Статус" else row.get(header, "")
-        dialog = ValuePreviewDialog(header, self._plain_value(value), self)
+        dialog = ValuePreviewDialog(header, _plain_value(value), self)
         dialog.exec()
 
     def _show_context_menu(self, position: Any) -> None:
-        item = self.table.itemAt(position)
+        index = self.table.indexAt(position)
         menu = QMenu(self)
         copy_action = menu.addAction("Копировать выделенное")
         copy_all_action = menu.addAction("Копировать всё")
-        if item is not None:
+        if index.isValid():
             menu.addSeparator()
             preview_action = menu.addAction("Показать полностью")
             url_action = menu.addAction("Открыть URL строки")
@@ -360,17 +453,15 @@ class ResultsTab(QWidget):
         elif chosen == copy_all_action:
             self.copy_all()
         elif preview_action is not None and chosen == preview_action:
-            self._on_double_clicked(item)
+            self._on_double_clicked(index)
         elif url_action is not None and chosen == url_action:
-            self._open_row_url(item.row())
+            self._open_row_url(index.row())
 
     def _open_row_url(self, row_index: int) -> None:
-        if not (0 <= row_index < len(self._rows)):
+        rows = self._model.rows
+        if not (0 <= row_index < len(rows)):
             return
-        row = self._rows[row_index]
+        row = rows[row_index]
         url = str(row.get("URL") or row.get("__url__") or "").strip()
-        if not url and "URL" in self._column_index:
-            item = self.table.item(row_index, self._column_index["URL"])
-            url = item.text() if item else ""
-        if url.startswith(("http://", "https://")):
+        if url:
             QDesktopServices.openUrl(QUrl(url))

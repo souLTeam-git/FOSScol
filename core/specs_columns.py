@@ -14,7 +14,9 @@ quotes.  Columns that are not mentioned keep their original order.
 
 from __future__ import annotations
 
+import json
 import re
+from functools import lru_cache
 from typing import Any, Iterable
 
 _QUOTES = "\"'«»“”„`"
@@ -83,8 +85,35 @@ def flatten_priority_columns(value: Any) -> list[str]:
     return [name for group in parse_priority_columns(value) for name in group]
 
 
+@lru_cache(maxsize=64)
+def _cached_priority_groups(key: str) -> tuple[frozenset[str], ...]:
+    raw = json.loads(key)
+    groups: list[frozenset[str]] = []
+    seen: set[frozenset[str]] = set()
+    for group in parse_priority_columns(raw):
+        keys = {normalize_column_key(name) for name in group}
+        keys.discard("")
+        if not keys:
+            continue
+        signature = frozenset(keys)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        groups.append(signature)
+    return tuple(groups)
+
+
 def build_priority_groups(value: Any) -> list[set[str]]:
     """Return normalised synonym groups, dropping empty/duplicate groups."""
+
+    if not value:
+        return []
+    try:
+        cache_key = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        cache_key = ""
+    if cache_key:
+        return [set(group) for group in _cached_priority_groups(cache_key)]
 
     groups: list[set[str]] = []
     seen: set[frozenset[str]] = set()

@@ -123,7 +123,7 @@ def apply_plugins(
     result = row
     for run in runs if runs is not None else resolve_plugins(campaign):
         try:
-            updated = run.plugin.process_row(result, dict(run.config), campaign)
+            updated = run.plugin.process_row(result, run.config, campaign)
         except Exception as exc:  # noqa: BLE001 - one plugin must not stop parsing
             if errors is not None:
                 message = str(exc).strip().splitlines()

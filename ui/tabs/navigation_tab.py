@@ -117,10 +117,16 @@ class NavigationTab(QWidget):
         engine_layout.setVerticalSpacing(7)
 
         mode_label = QLabel("Режим:")
-        mode_value = QLabel("Playwright Chromium")
-        mode_value.setObjectName("statusStrong")
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Playwright Chromium", "playwright_chromium")
+        self.mode_combo.addItem("HTTP (быстрый, без JS)", "http")
+        self.mode_combo.setToolTip(
+            "Playwright Chromium — полный рендер JS и обход сценариев.\n"
+            "HTTP — быстрый сбор статического HTML без запуска браузера."
+        )
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         engine_layout.addWidget(mode_label, 0, 0)
-        engine_layout.addWidget(mode_value, 0, 1)
+        engine_layout.addWidget(self.mode_combo, 0, 1)
 
         threads_label = QLabel("Потоков:")
         self.threads_spin = QSpinBox()
@@ -257,6 +263,10 @@ class NavigationTab(QWidget):
         self.depth_spin.setValue(max(0, int(navigation.get("max_depth", 10) or 0)))
 
         engine = campaign.get("engine") if isinstance(campaign.get("engine"), dict) else {}
+        mode_value = str(engine.get("mode") or "playwright_chromium").strip().lower()
+        mode_index = self.mode_combo.findData(mode_value)
+        self.mode_combo.setCurrentIndex(mode_index if mode_index >= 0 else 0)
+        self._sync_mode_controls()
         self.threads_spin.setValue(max(1, min(32, int(engine.get("threads", 3) or 3))))
         self.delay_min_spin.setValue(max(0, int(engine.get("delay_min_ms", 3000) or 0)))
         self.delay_max_spin.setValue(max(0, int(engine.get("delay_max_ms", 7000) or 0)))
@@ -279,9 +289,19 @@ class NavigationTab(QWidget):
                 xpaths.append(item.text().strip())
         return {"gather_links_xpaths": xpaths, "max_depth": self.depth_spin.value()}
 
+    def _sync_mode_controls(self) -> None:
+        is_browser = self.mode_combo.currentData() != "http"
+        self.headless_checkbox.setEnabled(is_browser)
+        self.images_checkbox.setEnabled(is_browser)
+        self.heavy_checkbox.setEnabled(is_browser)
+
+    def _on_mode_changed(self) -> None:
+        self._sync_mode_controls()
+        self._emit_changed()
+
     def engine_settings(self) -> dict:
         return {
-            "mode": "playwright_chromium",
+            "mode": str(self.mode_combo.currentData() or "playwright_chromium"),
             "headless": self.headless_checkbox.isChecked(),
             "threads": self.threads_spin.value(),
             "delay_min_ms": self.delay_min_spin.value(),

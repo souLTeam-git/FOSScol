@@ -283,7 +283,7 @@ QTextEdit#logView {
     font-size: 8.5pt;
     padding: 5px;
 }
-QTableWidget, QTreeWidget, QListWidget {
+QTableWidget, QTableView, QTreeWidget, QListWidget {
     background: #ffffff;
     border: 1px solid #e0e5ec;
     border-radius: 7px;
@@ -293,7 +293,7 @@ QTableWidget, QTreeWidget, QListWidget {
     selection-background-color: #e7efff;
     selection-color: #172234;
 }
-QTableWidget::item, QTreeWidget::item, QListWidget::item {
+QTableWidget::item, QTableView::item, QTreeWidget::item, QListWidget::item {
     padding: 3px 5px;
     border-bottom: 1px solid #f1f3f6;
 }
@@ -301,7 +301,7 @@ QTreeWidget::item {
     padding: 4px 5px;
     border-bottom: none;
 }
-QTreeWidget::item:selected, QTableWidget::item:selected, QListWidget::item:selected {
+QTreeWidget::item:selected, QTableWidget::item:selected, QTableView::item:selected, QListWidget::item:selected {
     background: #e7efff;
     color: #172234;
 }
@@ -321,6 +321,8 @@ QHeaderView::section {
 QTableCornerButton::section {
     background: #f4f6f9;
     border: none;
+    border-bottom: 1px solid #dde2e9;
+    border-right: 1px solid #eaedf2;
 }
 QTabWidget::pane {
     border: 1px solid #dde2e9;

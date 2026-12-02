@@ -14,15 +14,22 @@ applies proxies per browser context.
 
 from __future__ import annotations
 
+import gzip
+import http.cookiejar
 import json
+import platform
 import queue
 import random
+import re
 import socket
+import ssl
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field as dataclass_field
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -44,18 +51,15 @@ from core.extractor import (
     FieldExtractor,
     cached_xpath,
     is_meaningful_value,
+    parse_html,
 )
+from core.logger import default_data_dir, log_engine_message
 from core.plugins.chain import apply_plugins, resolve_plugins
 
 LogCallback = Callable[[str, str], None]
 ResultCallback = Callable[[dict[str, Any]], None]
 ProgressCallback = Callable[[int, int], None]
 PauseCallback = Callable[[bool, str], None]
-
-USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-)
 
 # The shared browser is started by the thread that calls ``run()`` and is
 # reached by the workers over the DevTools protocol (the sync Playwright API
@@ -78,9 +82,10 @@ STEALTH_INIT_SCRIPT = r"""
 
 IMAGE_WAIT_TIMEOUT_MS = 3000
 DOM_READY_TIMEOUT_MS = 4000
+DOM_READY_EARLY_MS = 900
 DOM_READY_MIN_MS = 2500
 DOM_READY_PENDING_MS = 3200
-DOM_READY_STABLE_TICKS = 3
+DOM_READY_STABLE_TICKS = 2
 DOM_RETRY_WAIT_MS = 1800
 FIELD_RETRY_RATIO = 0.5
 FIELD_RETRY_TIMEOUT_RATIO = 0.75
@@ -89,17 +94,42 @@ CAPTCHA_POLL_SECONDS = 1.0
 CAPTCHA_CLEAR_TICKS = 2
 CAPTCHA_MAX_ATTEMPTS = 2
 CAPTCHA_STATUS_CODES = frozenset({403, 429, 503})
-CAPTCHA_HEADER_NAMES = ("cf-mitigated", "x-datadome")
+CAPTCHA_HEADER_NAMES = (
+    "cf-mitigated",
+    "x-datadome",
+    "x-sucuri-id",
+    "x-amzn-waf-action",
+)
 HEAVY_RESOURCE_TYPES = frozenset({"image", "media", "font"})
 TRACKER_HOST_MARKERS = (
     "google-analytics.com",
     "googletagmanager.com",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "adservice.google.com",
     "doubleclick.net",
     "facebook.com",
     "facebook.net",
     "hotjar.com",
     "hotjar.io",
     "clarity.ms",
+    "mc.yandex.ru",
+    "criteo.com",
+    "criteo.net",
+    "tawk.to",
+    "jivosite.com",
+    "intercom.io",
+    "sentry.io",
+    "tiktok.com",
+)
+BLOCK_ROUTE_PATTERN = re.compile(
+    r"(?:\.(?:png|jpe?g|webp|gif|svg|ico|bmp|avif|woff2?|ttf|otf|eot|mp4|webm|mp3|ogg)(?:[?#]|$)"
+    r"|google-analytics\.com|googletagmanager\.com|googlesyndication\.com"
+    r"|googleadservices\.com|adservice\.google\.com|doubleclick\.net"
+    r"|facebook\.com|facebook\.net|hotjar\.com|hotjar\.io|clarity\.ms"
+    r"|mc\.yandex\.ru|criteo\.com|criteo\.net|tawk\.to|jivosite\.com"
+    r"|intercom\.io|sentry\.io|tiktok\.com)",
+    re.I,
 )
 CAPTCHA_MARKERS_JS = r"""
 () => {
@@ -112,6 +142,17 @@ CAPTCHA_MARKERS_JS = r"""
     '[data-sitekey]',
     'iframe[src*="challenges.cloudflare.com"]',
     'iframe[src*="recaptcha"]',
+    'iframe[src*="hcaptcha"]',
+    'iframe[src*="turnstile"]',
+    'iframe[src*="arkoselabs"]',
+    'iframe[src*="funcaptcha"]',
+    'iframe[src*="geetest"]',
+    'iframe[src*="datadome"]',
+    'iframe[src*="captcha"]',
+    '[class*="captcha"]',
+    '[id*="captcha"]',
+    '[class*="turnstile"]',
+    '[id*="turnstile"]',
   ];
   const found = [];
   for (const selector of selectors) {
@@ -120,6 +161,23 @@ CAPTCHA_MARKERS_JS = r"""
     } catch (error) {
       /* a broken selector must not break detection */
     }
+  }
+  try {
+    const globals = [
+      'turnstile',
+      'grecaptcha',
+      'hcaptcha',
+      'ddjskey',
+      'initGeetest',
+      'initGeetest4',
+    ];
+    for (const name of globals) {
+      if (typeof window[name] !== 'undefined' && window[name] !== null) {
+        found.push(`window.${name}`);
+      }
+    }
+  } catch (error) {
+    /* ignore */
   }
   try {
     const marker = '/cdn-cgi/challenge-platform/';
@@ -229,7 +287,12 @@ DOM_READY_WAIT_JS = r"""
   const fieldReady = total > 0 && matched >= required;
   // A short grace period stops the wait from finishing during a brief pause
   // in rendering (throttled tab) before late blocks such as spec tables load.
-  const graceElapsed = elapsed >= minWait;
+  // When at least half of XPaths already have real text and zero containers are
+  // pending, exit earlier once the DOM is stable.
+  const earlyWait = payload && payload.earlyWait ? payload.earlyWait : 900;
+  const strongFields = total > 0 && matched >= Math.max(required, Math.ceil(total * 0.5));
+  const graceElapsed =
+    elapsed >= minWait || (strongFields && pending === 0 && elapsed >= earlyWait);
   const pendingSettled = pending === 0 || elapsed >= pendingWait;
   const ready =
     allFields ||
@@ -433,8 +496,10 @@ class CrawlEngine:
         self._on_pause = on_pause or (lambda paused, reason: None)
 
         engine = campaign.get("engine") if isinstance(campaign.get("engine"), dict) else {}
+        self.mode = str(engine.get("mode") or "playwright_chromium").strip().lower()
         self.threads = max(1, min(32, int(engine.get("threads", 3) or 3)))
         self.headless = bool(engine.get("headless", False))
+        self.persistent_profile = bool(engine.get("persistent_profile", True))
         self.disable_images = bool(engine.get("disable_images", True))
         self.block_heavy_resources = bool(engine.get("block_heavy_resources", True))
         self.delay_min = max(0, int(engine.get("delay_min_ms", 0) or 0)) / 1000.0
@@ -524,13 +589,17 @@ class CrawlEngine:
 
         # Shared-browser state.  In the common case (no proxies or one shared
         # proxy) ``run()`` launches a single Chromium and every worker opens
-        # its own tab in the default context.  With several proxies each
-        # worker still launches its own browser, because Chromium applies a
-        # proxy per browser context (and each context is a separate window).
+        # its own tab in the default context.  With several proxies in headless
+        # mode, workers still share one Chromium process via separate contexts.
         self._shared_mode = False
+        self._multi_proxy_shared = False
         self._cdp_url = ""
         self._host_browser: Browser | None = None
+        self._host_context: BrowserContext | None = None
         self._host_playwright: Playwright | None = None
+        self._warmup_event = threading.Event()
+        self._http_cookie_jar = http.cookiejar.CookieJar()
+        self._http_cookie_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Control
@@ -635,6 +704,14 @@ class CrawlEngine:
     # ------------------------------------------------------------------
     def _log(self, level: str, message: str) -> None:
         try:
+            log_engine_message(
+                level,
+                message,
+                campaign_name=str(self.campaign.get("campaign_name") or ""),
+            )
+        except Exception:
+            pass
+        try:
             self._on_log(level, message)
         except Exception:
             pass
@@ -711,6 +788,21 @@ class CrawlEngine:
             sock.bind(("127.0.0.1", 0))
             return int(sock.getsockname()[1])
 
+    def _profile_dir(self, suffix: str = "") -> Path:
+        """Return a cross-platform persistent Chromium profile directory."""
+
+        raw = ""
+        if self._start_hosts:
+            raw = sorted(self._start_hosts)[0]
+        if not raw:
+            raw = str(self.campaign.get("campaign_name") or "default")
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", raw).strip("._-") or "default"
+        if suffix:
+            slug = f"{slug}{suffix}"
+        path = default_data_dir() / "profiles" / slug
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
     def _launch_options(self, proxy_raw: str = "") -> dict[str, Any]:
         options: dict[str, Any] = {
             "headless": self.headless,
@@ -718,6 +810,20 @@ class CrawlEngine:
                 "--disable-blink-features=AutomationControlled",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--disable-extensions",
+                "--no-pings",
+                "--mute-audio",
+                "--disable-notifications",
+                "--disable-domain-reliability",
+                "--disable-component-update",
+                "--disable-client-side-phishing-detection",
+                "--process-per-site",
+                "--disable-features=IsolateOrigins,site-per-process",
+                "--js-flags=--max-old-space-size=256",
+                "--disk-cache-size=52428800",
+                "--media-cache-size=1048576",
             ],
         }
         if proxy_raw:
@@ -746,17 +852,50 @@ class CrawlEngine:
         options["args"] = [
             *options["args"],
             f"--remote-debugging-port={port}",
-            f"--user-agent={USER_AGENT}",
             "--lang=ru-RU",
             "--window-size=1440,900",
             "--ignore-certificate-errors",
         ]
         playwright = sync_playwright().start()
         browser: Browser | None = None
+        context: BrowserContext | None = None
         try:
-            browser = playwright.chromium.launch(**options)
+            if self.persistent_profile:
+                profile_dir = self._profile_dir()
+                persistent_options: dict[str, Any] = {
+                    **options,
+                    "locale": "ru-RU",
+                    "ignore_https_errors": True,
+                }
+                if self.headless:
+                    persistent_options["viewport"] = {"width": 1440, "height": 900}
+                else:
+                    persistent_options["no_viewport"] = True
+                try:
+                    context = playwright.chromium.launch_persistent_context(
+                        str(profile_dir), **persistent_options
+                    )
+                    browser = context.browser
+                    self._log(
+                        "debug",
+                        f"Постоянный профиль браузера: {profile_dir}",
+                    )
+                except PlaywrightError as exc:
+                    self._log(
+                        "warning",
+                        f"Не удалось открыть постоянный профиль ({self._short_error(exc)}), "
+                        "использую временный профиль.",
+                    )
+                    context = None
+            if context is None:
+                browser = playwright.chromium.launch(**options)
             self._wait_for_cdp(endpoint)
         except Exception as exc:
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
             if browser is not None:
                 try:
                     browser.close()
@@ -773,6 +912,7 @@ class CrawlEngine:
                 f"Не удалось запустить Chromium{suffix}: {self._short_error(exc)}"
             ) from exc
         self._host_playwright = playwright
+        self._host_context = context
         self._host_browser = browser
         self._cdp_url = endpoint
         self._shared_mode = True
@@ -802,12 +942,19 @@ class CrawlEngine:
     def _stop_shared_browser(self) -> None:
         """Close the host browser after every worker has disconnected."""
 
+        context = self._host_context
         browser = self._host_browser
         playwright = self._host_playwright
+        self._host_context = None
         self._host_browser = None
         self._host_playwright = None
         self._cdp_url = ""
         self._shared_mode = False
+        if context is not None:
+            try:
+                context.close()
+            except Exception:
+                pass
         if browser is not None:
             try:
                 browser.close()
@@ -821,20 +968,42 @@ class CrawlEngine:
 
     def _launch(
         self, playwright: Playwright, worker_index: int
-    ) -> tuple[Browser, BrowserContext]:
+    ) -> tuple[Browser | None, BrowserContext]:
         """Launch a dedicated Chromium for one worker (multi-proxy mode)."""
 
         proxy_raw = (
             self.proxies[worker_index % len(self.proxies)] if self.proxies else ""
         )
+        launch_options = self._launch_options(proxy_raw)
+        if self.persistent_profile:
+            profile_dir = self._profile_dir(f"-w{worker_index}")
+            persistent_options: dict[str, Any] = {
+                **launch_options,
+                "locale": "ru-RU",
+                "viewport": {"width": 1440, "height": 900},
+                "ignore_https_errors": True,
+            }
+            try:
+                context = playwright.chromium.launch_persistent_context(
+                    str(profile_dir), **persistent_options
+                )
+                context.set_default_timeout(45000)
+                context.set_default_navigation_timeout(60000)
+                return context.browser, context
+            except PlaywrightError as exc:
+                self._log(
+                    "warning",
+                    f"Поток {worker_index + 1}: постоянный профиль недоступен "
+                    f"({self._short_error(exc)}), использую временный профиль.",
+                )
+
         try:
-            browser = playwright.chromium.launch(**self._launch_options(proxy_raw))
+            browser = playwright.chromium.launch(**launch_options)
         except PlaywrightError as exc:
             suffix = f" (прокси {proxy_raw})" if proxy_raw else ""
             raise CrawlError(f"Не удалось запустить Chromium{suffix}: {exc}") from exc
 
         context_options: dict[str, Any] = {
-            "user_agent": USER_AGENT,
             "locale": "ru-RU",
             "viewport": {"width": 1440, "height": 900},
             "ignore_https_errors": True,
@@ -854,13 +1023,13 @@ class CrawlEngine:
         return browser, context
 
     def _connect_shared_browser(
-        self,
+        self, proxy_raw: str = ""
     ) -> tuple[Playwright, Browser, BrowserContext]:
         """Connect one worker thread to the host browser and its context.
 
         Each worker gets its own Playwright connection and therefore its own
-        Python wrappers; they all resolve to the same default browser context,
-        which is what turns their pages into tabs of a single window.
+        Python wrappers; they all resolve to the same default browser context
+        (or a dedicated proxy context in headless multi-proxy mode).
         """
 
         playwright = sync_playwright().start()
@@ -872,6 +1041,27 @@ class CrawlEngine:
             except Exception:
                 pass
             raise
+        if proxy_raw:
+            try:
+                context = browser.new_context(
+                    proxy=parse_proxy(proxy_raw),
+                    locale="ru-RU",
+                    viewport={"width": 1440, "height": 900},
+                    ignore_https_errors=True,
+                )
+                context.set_default_timeout(45000)
+                context.set_default_navigation_timeout(60000)
+                return playwright, browser, context
+            except Exception:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                try:
+                    playwright.stop()
+                except Exception:
+                    pass
+                raise
         contexts = browser.contexts
         if not contexts:
             try:
@@ -905,11 +1095,11 @@ class CrawlEngine:
         except PlaywrightError:
             pass
         if self._image_blocking_active():
-            # Routes are attached per tab: in shared mode one context holds
-            # every worker's tab, and lifting the image block for a captcha in
-            # one tab must not affect the others.
+            # Route only image/media/font/tracker URLs so HTML/JS/CSS/XHR never
+            # cross the Python IPC bridge and Chromium does not buffer network
+            # responses in RAM (unlike CDP Network.enable).
             try:
-                page.route("**/*", self._make_route_handler(page))
+                page.route(BLOCK_ROUTE_PATTERN, self._make_route_handler(page))
             except PlaywrightError:
                 pass
 
@@ -1059,6 +1249,17 @@ class CrawlEngine:
         selector = str(field.get("selector") or "").lower()
         return any(token in selector for token in ("@src", "@data-src", "//img", "og:image"))
 
+    def _has_target_fields_configured(self) -> bool:
+        """True when the campaign defines at least one non-URL, non-image field."""
+
+        for field in self.fields:
+            if str(field.get("type") or "").strip().lower() == "spec_url":
+                continue
+            if self._is_image_field(field):
+                continue
+            return True
+        return False
+
     def _has_meaningful_fields(self, values: dict[str, Any]) -> bool:
         """True when at least one real (non-URL, non-image) field was filled."""
 
@@ -1098,15 +1299,57 @@ class CrawlEngine:
             signals.append("WAF-заголовок")
         return signals
 
-    def _handle_captcha(self, page: Page, url: str) -> bool:
-        """Pause the crawl and wait until the captcha markers disappear.
+    def _page_looks_resolved(self, page: Page, blocked_url: str) -> bool:
+        """Language-independent check used when a structural block was paused."""
+
+        try:
+            current_url = page.url or ""
+        except (PlaywrightError, ValueError):
+            current_url = ""
+        if current_url and current_url != blocked_url and not self._captcha_markers(page):
+            return True
+        try:
+            state = page.evaluate(
+                """() => ({
+                    elements: document.getElementsByTagName('*').length,
+                    text: (document.body && document.body.innerText || '').length
+                })"""
+            )
+            if (
+                isinstance(state, dict)
+                and int(state.get("elements", 0) or 0) >= 200
+                and int(state.get("text", 0) or 0) >= 150
+                and not self._captcha_markers(page)
+            ):
+                return True
+        except (PlaywrightError, ValueError, TypeError):
+            pass
+        try:
+            html = page.content()
+            outcome = self.extractor.extract(html, current_url or blocked_url)
+            if self._has_meaningful_fields(outcome.values):
+                return True
+        except (PlaywrightError, ValueError):
+            pass
+        return False
+
+    def _handle_captcha(
+        self, page: Page, url: str, *, structural: bool = False
+    ) -> bool:
+        """Pause the crawl and wait until the captcha/block is resolved.
 
         Returns ``True`` when the check looks passed (the caller re-parses the
-        URL), ``False`` when the wait timed out or another tab is already
-        handling the same block (the caller puts the URL back into the queue).
+        URL), ``False`` when the wait timed out, headless mode cannot show a
+        window, or another tab is already handling the same block.
         """
 
         if self._stop_event.is_set():
+            return False
+        if self.headless:
+            self._log(
+                "warning",
+                f"Капча/блокировка на {url} в headless-режиме: окно не видно, пройти проверку нельзя.",
+            )
             return False
         if not self._captcha_lock.acquire(blocking=False):
             self._log(
@@ -1121,11 +1364,6 @@ class CrawlEngine:
                 f"Капча/блокировка на {url}. Все потоки на паузе — пройдите проверку "
                 f"в открытом окне браузера (ожидание до {CAPTCHA_WAIT_SECONDS} с).",
             )
-            if self.headless:
-                self._log(
-                    "warning",
-                    "Браузер запущен в headless-режиме: окно не видно, капчу пройти нельзя.",
-                )
             try:
                 page.bring_to_front()
             except (PlaywrightError, ValueError):
@@ -1146,13 +1384,17 @@ class CrawlEngine:
             clear_ticks = 0
             resolved = False
             while not self._stop_event.is_set():
-                if self._captcha_markers(page):
-                    clear_ticks = 0
+                if structural:
+                    is_clear = self._page_looks_resolved(page, url)
                 else:
+                    is_clear = not self._captcha_markers(page)
+                if is_clear:
                     clear_ticks += 1
                     if clear_ticks >= CAPTCHA_CLEAR_TICKS:
                         resolved = True
                         break
+                else:
+                    clear_ticks = 0
                 if time.monotonic() - started >= CAPTCHA_WAIT_SECONDS:
                     break
                 self._stop_event.wait(CAPTCHA_POLL_SECONDS)
@@ -1244,7 +1486,7 @@ class CrawlEngine:
                 IMAGE_XPATH_WAIT_JS,
                 arg=list(image_xpaths),
                 timeout=IMAGE_WAIT_TIMEOUT_MS,
-                polling=100,
+                polling=200,
             ).json_value()
         except PlaywrightTimeoutError:
             elapsed = int((time.monotonic() - started) * 1000)
@@ -1304,13 +1546,14 @@ class CrawlEngine:
                     "xpaths": list(self.field_xpaths),
                     "token": token,
                     "minStable": DOM_READY_STABLE_TICKS,
+                    "earlyWait": DOM_READY_EARLY_MS,
                     "minWait": DOM_READY_MIN_MS,
                     "pendingWait": DOM_READY_PENDING_MS,
                     "minMatched": max(0, int(min_matched)),
                     "requireAll": bool(require_all),
                 },
                 timeout=DOM_READY_TIMEOUT_MS,
-                polling=120,
+                polling=250,
             ).json_value()
         except PlaywrightTimeoutError:
             elapsed = int((time.monotonic() - started) * 1000)
@@ -1388,6 +1631,10 @@ class CrawlEngine:
         under_rendered = pending > 0 and ratio < 0.9
         if ratio >= limit and not under_rendered:
             return False
+        if isinstance(dom_state, dict) and dom_state.get("empty") and filled == 0:
+            # Truly empty/stub pages (< 150 elements, < 100 chars) have no
+            # deferred spec tables to wait for; skip the retry pass.
+            return False
         if filled == 0:
             # Nothing at all was extracted: retry only when the page itself
             # looks loaded (blocked/empty pages should not be fetched twice).
@@ -1415,10 +1662,14 @@ class CrawlEngine:
         url: str,
         dom_state: dict[str, Any] | None = None,
         blocked_markers: list[str] | None = None,
-    ) -> tuple[str, str, ExtractionOutcome]:
+    ) -> tuple[str, str, ExtractionOutcome, Any]:
         html = page.content()
         page_url = page.url
-        outcome = self.extractor.extract(html, page_url)
+        try:
+            document = parse_html(html)
+        except (etree.ParserError, ValueError):
+            document = None
+        outcome = self.extractor.extract(html, page_url, document=document)
         if blocked_markers and self._count_filled_fields(outcome.values) == 0:
             # A challenge screen has no campaign fields to re-render, so the
             # extra pass would only delay the captcha pause.
@@ -1427,9 +1678,9 @@ class CrawlEngine:
                 f"Страница похожа на капчу ({', '.join(blocked_markers[:3])}), "
                 f"повторное извлечение не требуется — {url}",
             )
-            return html, page_url, outcome
+            return html, page_url, outcome, document
         if not self._should_retry_extraction(outcome, page, url, dom_state):
-            return html, page_url, outcome
+            return html, page_url, outcome, document
 
         min_matched = 0
         if isinstance(dom_state, dict):
@@ -1450,12 +1701,12 @@ class CrawlEngine:
         try:
             page.wait_for_timeout(DOM_RETRY_WAIT_MS)
         except (PlaywrightTimeoutError, PlaywrightError):
-            return html, page_url, outcome
+            return html, page_url, outcome, document
         if self._stop_event.is_set():
-            return html, page_url, outcome
+            return html, page_url, outcome, document
         self._wait_if_paused()
         if self._stop_event.is_set():
-            return html, page_url, outcome
+            return html, page_url, outcome, document
 
         self._wait_for_dom_ready(
             page,
@@ -1466,15 +1717,21 @@ class CrawlEngine:
         )
         retry_html = page.content()
         retry_url = page.url
-        retry_outcome = self.extractor.extract(retry_html, retry_url)
+        try:
+            retry_document = parse_html(retry_html)
+        except (etree.ParserError, ValueError):
+            retry_document = None
+        retry_outcome = self.extractor.extract(
+            retry_html, retry_url, document=retry_document
+        )
         retry_filled = self._count_filled_fields(retry_outcome.values)
         self._log(
             "debug",
             f"Повторное извлечение: {retry_filled}/{total} полей — {url}",
         )
         if retry_filled >= filled:
-            return retry_html, retry_url, retry_outcome
-        return html, page_url, outcome
+            return retry_html, retry_url, retry_outcome, retry_document
+        return html, page_url, outcome, document
 
     def _apply_row_plugins(self, row: dict[str, Any], url: str) -> int:
         """Run the active plugin chain and return the number of new columns."""
@@ -1545,8 +1802,12 @@ class CrawlEngine:
                         raise CaptchaBlockedError(
                             f"капча не пройдена за {CAPTCHA_MAX_ATTEMPTS} попытки"
                         )
-                    if self._handle_captcha(page, url):
+                    if self._handle_captcha(page, url, structural=not initial_markers):
                         continue
+                    if self.headless:
+                        raise CaptchaBlockedError(
+                            f"блокировка ({'; '.join(hard_signals)}) в headless-режиме"
+                        )
                     self._requeue(url, depth)
                     return
             break
@@ -1556,11 +1817,11 @@ class CrawlEngine:
             with self._condition:
                 self._allowed_hosts.add(final_host)
 
-        try:
-            page.wait_for_timeout(350)
-            self._wait_for_campaign_images(page, image_xpaths, url)
-        except (PlaywrightTimeoutError, PlaywrightError) as exc:
-            self._log("debug", f"Начальная пауза перед извлечением прервана: {self._short_error(exc)}")
+        if image_xpaths:
+            try:
+                self._wait_for_campaign_images(page, image_xpaths, url)
+            except (PlaywrightTimeoutError, PlaywrightError) as exc:
+                self._log("debug", f"Ожидание изображений прервано: {self._short_error(exc)}")
         self._wait_if_paused()
         if self._stop_event.is_set():
             return
@@ -1579,14 +1840,16 @@ class CrawlEngine:
         for marker in self._captcha_markers(page):
             if marker not in markers_before:
                 markers_before.append(marker)
-        html, page_url, outcome = self._extract_with_retry(
+        html, page_url, outcome, document = self._extract_with_retry(
             page, url, dom_state, markers_before
         )
         for message in outcome.errors:
             self._log("warning", f"Поле не извлечено на {url}: {message}")
 
-        if not self._stop_event.is_set() and not self._has_meaningful_fields(
-            outcome.values
+        if (
+            not self._stop_event.is_set()
+            and self._has_target_fields_configured()
+            and not self._has_meaningful_fields(outcome.values)
         ):
             # Anti-bot widgets are often injected by JS after the first check
             # or removed by the challenge script before extraction finishes.
@@ -1594,23 +1857,58 @@ class CrawlEngine:
             for marker in self._captcha_markers(page):
                 if marker not in late_markers:
                     late_markers.append(marker)
-            if late_markers:
+            is_empty_stub = bool(isinstance(dom_state, dict) and dom_state.get("empty"))
+            if late_markers or is_empty_stub:
                 attempt = self._register_captcha_attempt(url)
-                self._log(
-                    "warning",
-                    f"Капча появилась после рендера ({', '.join(late_markers[:3])}), "
-                    f"целевых полей нет — {url}",
+                reason_text = (
+                    f"Капча/блокировка ({', '.join(late_markers[:3])})"
+                    if late_markers
+                    else "Пустая страница/заглушка без целевых полей"
                 )
+                self._log("warning", f"{reason_text} — {url}")
                 if attempt > CAPTCHA_MAX_ATTEMPTS:
                     raise CaptchaBlockedError(
-                        f"капча не пройдена за {CAPTCHA_MAX_ATTEMPTS} попытки"
+                        f"капча/заглушка не пройдена за {CAPTCHA_MAX_ATTEMPTS} попытки"
                     )
-                if self._handle_captcha(page, url):
+                if self._handle_captcha(page, url, structural=not late_markers):
                     self._process_page(page, url, depth, image_xpaths)
                     return
+                if self.headless:
+                    raise CaptchaBlockedError(
+                        f"{reason_text} в headless-режиме"
+                    )
                 self._requeue(url, depth)
                 return
 
+            with self._condition:
+                self._errors += 1
+            self._emit_result(self._error_row(url, "Целевые поля не найдены"))
+            self._log(
+                "warning",
+                f"Целевые поля не найдены (не засчитано как OK): {url}",
+            )
+            return
+
+        self._store_shared_cookies(page)
+        self._finalize_page_result(
+            outcome=outcome,
+            page_url=page_url,
+            url=url,
+            html=html,
+            document=document,
+            depth=depth,
+        )
+
+    def _finalize_page_result(
+        self,
+        *,
+        outcome: ExtractionOutcome,
+        page_url: str,
+        url: str,
+        html: str,
+        document: Any,
+        depth: int,
+    ) -> None:
         row: dict[str, Any] = dict(outcome.values)
         # Lazy-loaded galleries often return root-relative paths; exports and
         # downstream plugins must always receive absolute image URLs.
@@ -1646,7 +1944,6 @@ class CrawlEngine:
 
         with self._condition:
             self._success += 1
-        self._store_shared_cookies(page)
         self._emit_result(row)
         self._log(
             "success",
@@ -1655,7 +1952,7 @@ class CrawlEngine:
         )
 
         if depth < self.max_depth and self.gather_xpaths and not self._stop_event.is_set():
-            links = self._gather_links(html, page.url)
+            links = self._gather_links(html, page_url, document=document)
             added = 0
             for link in links:
                 if self._enqueue(link, depth + 1):
@@ -1664,16 +1961,129 @@ class CrawlEngine:
                 self._log("debug", f"Добавлено ссылок: {added} (глубина {depth + 1})")
 
     @staticmethod
+    def _http_user_agent() -> str:
+        system = platform.system()
+        if system == "Windows":
+            os_token = "Windows NT 10.0; Win64; x64"
+        elif system == "Darwin":
+            os_token = "Macintosh; Intel Mac OS X 10_15_7"
+        else:
+            os_token = "X11; Linux x86_64"
+        return (
+            f"Mozilla/5.0 ({os_token}) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+        )
+
+    def _build_http_opener(self, index: int) -> urllib.request.OpenerDirector:
+        handlers: list[Any] = [
+            urllib.request.HTTPCookieProcessor(self._http_cookie_jar),
+            urllib.request.HTTPSHandler(context=ssl._create_unverified_context()),
+        ]
+        if self.proxies:
+            proxy_raw = self.proxies[index % len(self.proxies)]
+            proxy_settings = parse_proxy(proxy_raw)
+            if proxy_settings:
+                server = str(proxy_settings["server"])
+                username = proxy_settings.get("username")
+                password = proxy_settings.get("password")
+                if username:
+                    scheme, rest = server.split("://", 1)
+                    auth = f"{username}:{password or ''}@"
+                    server = f"{scheme}://{auth}{rest}"
+                handlers.append(
+                    urllib.request.ProxyHandler({"http": server, "https": server})
+                )
+        opener = urllib.request.build_opener(*handlers)
+        opener.addheaders = [
+            ("User-Agent", self._http_user_agent()),
+            ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            ("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"),
+            ("Accept-Encoding", "gzip, deflate"),
+        ]
+        return opener
+
+    def _process_page_http(
+        self, opener: urllib.request.OpenerDirector, url: str, depth: int
+    ) -> None:
+        self._wait_if_paused()
+        if self._stop_event.is_set():
+            return
+        self._log("info", f"[{depth}] HTTP: {url}")
+        try:
+            with opener.open(url, timeout=30) as response:
+                status = int(getattr(response, "status", 200) or 200)
+                page_url = str(response.geturl() or url)
+                headers = response.headers
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            raise PageLoadError(f"HTTP {exc.code} {exc.reason}".strip()) from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise PageLoadError(
+                f"Не удалось открыть страницу: {self._short_error(exc)}"
+            ) from exc
+
+        if status >= 400:
+            raise PageLoadError(f"HTTP {status}")
+
+        encoding = str(headers.get("Content-Encoding") or "").lower() if headers else ""
+        if "gzip" in encoding:
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                pass
+        charset = "utf-8"
+        if headers is not None:
+            charset = headers.get_content_charset() or "utf-8"
+        html = raw.decode(charset, errors="replace")
+
+        final_host = host_key(page_url)
+        if final_host:
+            with self._condition:
+                self._allowed_hosts.add(final_host)
+
+        try:
+            document = parse_html(html)
+        except (etree.ParserError, ValueError):
+            document = None
+        outcome = self.extractor.extract(html, page_url, document=document)
+        for message in outcome.errors:
+            self._log("warning", f"Поле не извлечено на {url}: {message}")
+
+        if (
+            not self._stop_event.is_set()
+            and self._has_target_fields_configured()
+            and not self._has_meaningful_fields(outcome.values)
+        ):
+            with self._condition:
+                self._errors += 1
+            self._emit_result(self._error_row(url, "Целевые поля не найдены"))
+            self._log(
+                "warning",
+                f"HTTP: целевые поля не найдены (не засчитано как OK): {url}",
+            )
+            return
+
+        self._finalize_page_result(
+            outcome=outcome,
+            page_url=page_url,
+            url=url,
+            html=html,
+            document=document,
+            depth=depth,
+        )
+
+    @staticmethod
     def _short_url(url: str, limit: int = 110) -> str:
         return url if len(url) <= limit else url[: limit - 1] + "…"
 
-    def _gather_links(self, html: str, base_url: str) -> list[str]:
-        try:
-            document = lxml.html.fromstring(html or "<html></html>")
-            if document.getroottree().getroot() is not document:
-                document = document.getroottree().getroot()
-        except (etree.ParserError, ValueError):
-            return []
+    def _gather_links(
+        self, html: str, base_url: str, *, document: Any = None
+    ) -> list[str]:
+        if document is None:
+            try:
+                document = parse_html(html)
+            except (etree.ParserError, ValueError):
+                return []
         found: list[str] = []
         for xpath in self.gather_xpaths:
             try:
@@ -1711,20 +2121,31 @@ class CrawlEngine:
     # Worker
     # ------------------------------------------------------------------
     def _worker(self, index: int) -> None:
+        http_mode = self.mode == "http"
+        http_opener: urllib.request.OpenerDirector | None = None
         playwright: Playwright | None = None
         browser: Browser | None = None
         context: BrowserContext | None = None
         page: Page | None = None
-        shared = self._shared_mode and bool(self._cdp_url)
+        shared = not http_mode and self._shared_mode and bool(self._cdp_url)
         rng = random.Random()
         try:
-            if shared:
-                playwright, browser, context = self._connect_shared_browser()
+            if http_mode:
+                http_opener = self._build_http_opener(index)
+                self._log("debug", f"Поток {index + 1}: HTTP-клиент готов")
+            elif shared:
+                proxy_raw = (
+                    self.proxies[index % len(self.proxies)]
+                    if self._multi_proxy_shared and self.proxies
+                    else ""
+                )
+                playwright, browser, context = self._connect_shared_browser(proxy_raw)
                 page = context.new_page()
                 self._prepare_page(page)
                 self._log(
                     "debug",
-                    f"Поток {index + 1}: вкладка открыта в общем окне Chromium",
+                    f"Поток {index + 1}: вкладка открыта в общем "
+                    + ("headless-Chromium (свой прокси)" if proxy_raw else "окне Chromium"),
                 )
             else:
                 playwright = sync_playwright().start()
@@ -1732,6 +2153,15 @@ class CrawlEngine:
                 page = context.new_page()
                 self._prepare_page(page)
                 self._log("debug", f"Поток {index + 1}: Chromium готов")
+
+            if index > 0:
+                while not self._warmup_event.is_set() and not self._stop_event.is_set():
+                    self._warmup_event.wait(0.25)
+                if not self._stop_event.is_set():
+                    stagger = min(2.0, index * 0.4 + rng.uniform(0.05, 0.3))
+                    if stagger > 0:
+                        self._stop_event.wait(stagger)
+
             while not self._stop_event.is_set():
                 self._wait_if_paused()
                 if self._stop_event.is_set():
@@ -1748,7 +2178,12 @@ class CrawlEngine:
                 try:
                     if self._stop_event.is_set():
                         continue
-                    self._process_page(page, url, depth, self.image_xpaths)
+                    if http_mode:
+                        assert http_opener is not None
+                        self._process_page_http(http_opener, url, depth)
+                    else:
+                        assert page is not None
+                        self._process_page(page, url, depth, self.image_xpaths)
                 except PageLoadError as exc:
                     with self._condition:
                         self._errors += 1
@@ -1775,6 +2210,8 @@ class CrawlEngine:
                     self._log("error", f"Сбой обработки {url}: {message}")
                 finally:
                     self._task_done()
+                    if index == 0 and not self._warmup_event.is_set():
+                        self._warmup_event.set()
 
                 if self._stop_event.is_set():
                     break
@@ -1789,6 +2226,8 @@ class CrawlEngine:
                 self._worker_errors.append(message)
             self._log("error", message)
         finally:
+            if index == 0 and not self._warmup_event.is_set():
+                self._warmup_event.set()
             if page is not None:
                 self._forget_page(page)
                 try:
@@ -1798,6 +2237,11 @@ class CrawlEngine:
             if shared:
                 # Disconnecting a CDP client must not close the host browser
                 # or the shared context that the other tabs still use.
+                if self._multi_proxy_shared and context is not None:
+                    try:
+                        context.close()
+                    except (PlaywrightError, ValueError):
+                        pass
                 if browser is not None:
                     try:
                         browser.close()
@@ -1882,10 +2326,30 @@ class CrawlEngine:
             self._enqueue(start, 0)
 
         worker_count = self.threads
-        if len(self.proxies) <= 1:
+        if worker_count > 1:
+            self._warmup_event.clear()
             self._log(
                 "info",
-                f"Браузер: одно окно Chromium, по вкладке на поток ({worker_count}).",
+                "Безопасный старт: поток 1 прогревает сессию перед запуском остальных потоков.",
+            )
+        else:
+            self._warmup_event.set()
+        self._multi_proxy_shared = (
+            self.mode != "http" and len(self.proxies) > 1 and self.headless
+        )
+        if self.mode == "http":
+            self._log(
+                "info",
+                f"Режим HTTP (без Chromium): потоков {worker_count}.",
+            )
+        elif len(self.proxies) <= 1 or self._multi_proxy_shared:
+            self._log(
+                "info",
+                (
+                    f"Прокси (headless): один процесс Chromium, отдельный контекст на поток ({worker_count})."
+                    if self._multi_proxy_shared
+                    else f"Браузер: одно окно Chromium, по вкладке на поток ({worker_count})."
+                ),
             )
             try:
                 self._start_shared_browser()

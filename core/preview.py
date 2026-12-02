@@ -23,7 +23,6 @@ from core.engine import (
     CAPTCHA_MARKERS_JS,
     CAPTCHA_STATUS_CODES,
     DOM_READY_WAIT_JS,
-    USER_AGENT,
     normalize_url,
 )
 from core.extractor import ExtractionOutcome, FieldExtractor
@@ -121,7 +120,6 @@ def capture_page(
         playwright = sync_playwright().start()
         browser = playwright.chromium.launch(headless=headless)
         context = browser.new_context(
-            user_agent=USER_AGENT,
             locale="ru-RU",
             viewport={"width": 1440, "height": 900},
             ignore_https_errors=True,
